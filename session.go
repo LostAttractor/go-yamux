@@ -89,8 +89,7 @@ type Session struct {
 	// acceptCh is used to pass ready streams to the client
 	acceptCh chan *Stream
 
-	// sendCh is used to send messages
-	sendCh chan []byte
+	sendQueue sendQueue
 
 	// pingCh and pingCh are used to send pings and pongs
 	pongCh, pingCh chan uint32
@@ -141,7 +140,7 @@ func newSession(config *Config, conn net.Conn, client bool, readBuf int, newMemo
 		inflight:         make(map[uint32]struct{}),
 		synCh:            make(chan struct{}, config.AcceptBacklog),
 		acceptCh:         make(chan *Stream, config.AcceptBacklog),
-		sendCh:           make(chan []byte, 64),
+		sendQueue:        newSendQueue(),
 		pongCh:           make(chan uint32, config.PingBacklog),
 		pingCh:           make(chan uint32),
 		recvDoneCh:       make(chan struct{}),
@@ -505,6 +504,10 @@ func (s *Session) extendKeepalive() {
 // For details see: https://github.com/libp2p/go-yamux/issues/129
 // and the test `TestSessionCloseDeadlock`
 func (s *Session) sendMsg(hdr header, body []byte, deadline <-chan struct{}, waitForShutDown bool) error {
+	return s.enqueue(hdr, body, deadline, waitForShutDown, nil)
+}
+
+func (s *Session) enqueue(hdr header, body []byte, deadline <-chan struct{}, waitForShutdown bool, stream *Stream) error {
 	select {
 	case <-s.shutdownCh:
 		return s.shutdownErr
@@ -517,28 +520,68 @@ func (s *Session) sendMsg(hdr header, body []byte, deadline <-chan struct{}, wai
 	default:
 	}
 
-	// duplicate as we're sending this async.
-	buf := pool.Get(headerSize + len(body))
-	copy(buf[:headerSize], hdr[:])
-	copy(buf[headerSize:], body)
+	var streamDone <-chan struct{}
+	if stream != nil {
+		if hdr.MsgType() == typeData {
+			streamDone = stream.writeDone
+		} else {
+			streamDone = stream.readDone
+		}
+	}
 
 	select {
 	case <-s.shutdownCh:
-		pool.Put(buf)
 		return s.shutdownErr
 	case <-s.sendDoneCh:
-		pool.Put(buf)
-		if waitForShutDown {
+		if waitForShutdown {
 			<-s.shutdownCh
 			return s.shutdownErr
 		}
 		return errSendLoopDone
-	case s.sendCh <- buf:
-		return nil
+	case s.sendQueue.slots <- struct{}{}:
+	case <-streamDone:
+		stream.stateLock.Lock()
+		defer stream.stateLock.Unlock()
+		return stream.sendErrLocked(hdr.MsgType())
 	case <-deadline:
-		pool.Put(buf)
 		return ErrTimeout
 	}
+	queued, err := s.enqueueReserved(hdr, body, stream)
+	if queued {
+		return nil
+	}
+	<-s.sendQueue.slots
+	if err != nil {
+		return err
+	}
+	if waitForShutdown {
+		<-s.shutdownCh
+		return s.shutdownErr
+	}
+	return errSendLoopDone
+}
+
+func (s *Session) enqueueReserved(hdr header, body []byte, stream *Stream) (bool, error) {
+	if stream != nil {
+		stream.stateLock.Lock()
+		defer stream.stateLock.Unlock()
+		if err := stream.sendErrLocked(hdr.MsgType()); err != nil {
+			return false, err
+		}
+	}
+	return s.sendQueue.push(hdr, body, true), nil
+}
+
+func (s *Session) enqueueStreamClose(hdr header) error {
+	select {
+	case <-s.shutdownCh:
+		return s.shutdownErr
+	default:
+	}
+	if !s.sendQueue.push(hdr, nil, false) {
+		return ErrSessionShutdown
+	}
+	return nil
 }
 
 // send is a long running goroutine that sends data
@@ -575,6 +618,7 @@ func (s *Session) sendLoop() (err error) {
 	}()
 
 	defer close(s.sendDoneCh)
+	defer s.sendQueue.stop()
 
 	// Extend the write deadline if we've passed the halfway point. This can
 	// be expensive so this ensures we only have to do this once every
@@ -612,7 +656,7 @@ func (s *Session) sendLoop() (err error) {
 
 	for {
 		// yield after processing the last message, if we've shutdown.
-		// s.sendCh is a buffered channel and Go doesn't guarantee select order.
+		// The sender queue may still have frames ready.
 		select {
 		case <-s.shutdownCh:
 			return nil
@@ -633,7 +677,8 @@ func (s *Session) sendLoop() (err error) {
 		default:
 			// Then send normal data.
 			select {
-			case buf = <-s.sendCh:
+			case <-s.sendQueue.wake:
+				buf = s.sendQueue.pop()
 			case pingID := <-s.pingCh:
 				buf = pool.Get(headerSize)
 				hdr := encode(typePing, flagSYN, 0, pingID)
@@ -675,7 +720,21 @@ func (s *Session) sendLoop() (err error) {
 			return err
 		}
 
-		_, err := writer.Write(buf)
+		n, err := writer.Write(buf)
+		if err == nil && n != len(buf) {
+			err = io.ErrShortWrite
+		}
+		if err == nil && buf[1] == typeWindowUpdate {
+			hdr := header(buf)
+			if hdr.Flags()&flagFIN != 0 {
+				s.streamLock.Lock()
+				stream := s.streams[hdr.StreamID()]
+				s.streamLock.Unlock()
+				if stream != nil {
+					stream.markFINWritten()
+				}
+			}
+		}
 		pool.Put(buf)
 
 		if err != nil {

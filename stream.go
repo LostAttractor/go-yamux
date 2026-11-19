@@ -48,6 +48,12 @@ type Stream struct {
 
 	recvNotifyCh chan struct{}
 	sendNotifyCh chan struct{}
+	readDone     chan struct{}
+	writeDone    chan struct{}
+	// Guarded by stateLock.
+	finWritten  bool
+	lingerDelay time.Duration
+	linger      *time.Timer
 
 	readDeadline, writeDeadline pipeDeadline
 }
@@ -71,6 +77,8 @@ func newStream(session *Session, id uint32, state streamState, initialWindow uin
 		epochStart:   time.Now(),
 		recvNotifyCh: make(chan struct{}, 1),
 		sendNotifyCh: make(chan struct{}, 1),
+		readDone:     make(chan struct{}),
+		writeDone:    make(chan struct{}),
 	}
 	return s
 }
@@ -90,8 +98,11 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 START:
 	s.stateLock.Lock()
 	state := s.readState
-	resetErr := s.readErr
+	err = s.readErrLocked()
 	s.stateLock.Unlock()
+	if err != nil {
+		return 0, err
+	}
 
 	switch state {
 	case halfOpen:
@@ -102,8 +113,6 @@ START:
 			return 0, io.EOF
 		}
 		// Closed, but we have data pending -> read.
-	case halfReset:
-		return 0, resetErr
 	default:
 		panic("unknown state")
 	}
@@ -112,6 +121,8 @@ START:
 	if s.recvBuf.Len() == 0 {
 		select {
 		case <-s.recvNotifyCh:
+			goto START
+		case <-s.readDone:
 			goto START
 		case <-s.readDeadline.wait():
 			return 0, ErrTimeout
@@ -147,20 +158,8 @@ func (s *Stream) write(b []byte) (n int, err error) {
 	var hdr header
 
 START:
-	s.stateLock.Lock()
-	state := s.writeState
-	resetErr := s.writeErr
-	s.stateLock.Unlock()
-
-	switch state {
-	case halfOpen:
-		// Open for writing -> write
-	case halfClosed:
-		return 0, ErrStreamClosed
-	case halfReset:
-		return 0, resetErr
-	default:
-		panic("unknown state")
+	if err := s.writeClosedErr(); err != nil {
+		return 0, err
 	}
 
 	// If there is no data available, block
@@ -169,6 +168,8 @@ START:
 		select {
 		case <-s.sendNotifyCh:
 			goto START
+		case <-s.writeDone:
+			return 0, s.writeClosedErr()
 		case <-s.writeDeadline.wait():
 			return 0, ErrTimeout
 		}
@@ -182,7 +183,7 @@ START:
 
 	// Send the header
 	hdr = encode(typeData, flags, s.id, max)
-	if err = s.session.sendMsg(hdr, b[:max], s.writeDeadline.wait(), true); err != nil {
+	if err = s.session.enqueue(hdr, b[:max], s.writeDeadline.wait(), true, s); err != nil {
 		return 0, err
 	}
 
@@ -193,11 +194,57 @@ START:
 	return int(max), err
 }
 
+func (s *Stream) writeClosedErr() error {
+	s.stateLock.Lock()
+	defer s.stateLock.Unlock()
+	return s.writeErrLocked()
+}
+
+func (s *Stream) writeErrLocked() error {
+	switch s.writeState {
+	case halfOpen:
+		return nil
+	case halfClosed:
+		return ErrStreamClosed
+	case halfReset:
+		return s.writeErr
+	default:
+		panic("unknown state")
+	}
+}
+
+func (s *Stream) stopReadLocked() {
+	if !isClosedChan(s.readDone) {
+		close(s.readDone)
+	}
+}
+
+func (s *Stream) readErrLocked() error {
+	if s.readState == halfReset {
+		return s.readErr
+	}
+	if isClosedChan(s.readDone) {
+		return ErrStreamClosed
+	}
+	return nil
+}
+
+func (s *Stream) sendErrLocked(msgType uint8) error {
+	if msgType == typeData {
+		return s.writeErrLocked()
+	}
+	return s.readErrLocked()
+}
+
 // sendFlags determines any flags that are appropriate
 // based on the current stream state
 func (s *Stream) sendFlags() uint16 {
 	s.stateLock.Lock()
 	defer s.stateLock.Unlock()
+	return s.sendFlagsLocked()
+}
+
+func (s *Stream) sendFlagsLocked() uint16 {
 	var flags uint16
 	switch s.state {
 	case streamInit:
@@ -241,21 +288,7 @@ func (s *Stream) sendWindowUpdate(deadline <-chan struct{}) error {
 
 	s.epochStart = now
 	hdr := encode(typeWindowUpdate, flags, s.id, delta)
-	return s.session.sendMsg(hdr, nil, deadline, true)
-}
-
-// sendClose is used to send a FIN
-func (s *Stream) sendClose() error {
-	flags := s.sendFlags()
-	flags |= flagFIN
-	hdr := encode(typeWindowUpdate, flags, s.id, 0)
-	return s.session.sendMsg(hdr, nil, nil, true)
-}
-
-// sendReset is used to send a RST
-func (s *Stream) sendReset(errCode uint32) error {
-	hdr := encode(typeWindowUpdate, flagRST, s.id, errCode)
-	return s.session.sendMsg(hdr, nil, nil, true)
+	return s.session.enqueue(hdr, nil, deadline, true, s)
 }
 
 // Reset resets the stream (forcibly closes the stream)
@@ -284,17 +317,19 @@ func (s *Stream) ResetWithError(errCode uint32) error {
 	if s.writeState == halfOpen {
 		s.writeState = halfReset
 		s.writeErr = &StreamError{Remote: false, ErrorCode: errCode}
+		close(s.writeDone)
 	}
 	if s.readState == halfOpen {
 		s.readState = halfReset
 		s.readErr = &StreamError{Remote: false, ErrorCode: errCode}
+		s.stopReadLocked()
 	}
 	s.state = streamFinished
 	s.notifyWaiting()
-	s.stateLock.Unlock()
 	if sendReset {
-		_ = s.sendReset(errCode)
+		_ = s.session.enqueueStreamClose(encode(typeWindowUpdate, flagRST, s.id, errCode))
 	}
+	s.stateLock.Unlock()
 	s.cleanup()
 	return nil
 }
@@ -315,14 +350,15 @@ func (s *Stream) CloseWrite() error {
 		panic("invalid state")
 	}
 	s.writeState = halfClosed
+	close(s.writeDone)
 	cleanup := s.readState != halfOpen
 	if cleanup {
 		s.state = streamFinished
 	}
+	flags := s.sendFlagsLocked() | flagFIN
+	err := s.session.enqueueStreamClose(encode(typeWindowUpdate, flags, s.id, 0))
 	s.stateLock.Unlock()
 	s.notifyWaiting()
-
-	err := s.sendClose()
 	if cleanup {
 		// we're fully closed, might as well be nice to the user and
 		// free everything early.
@@ -347,6 +383,7 @@ func (s *Stream) CloseRead() error {
 	}
 	s.readState = halfReset
 	s.readErr = ErrStreamReset
+	s.stopReadLocked()
 	cleanup = s.writeState != halfOpen
 	if cleanup {
 		s.state = streamFinished
@@ -367,18 +404,54 @@ func (s *Stream) Close() error {
 	return s.CloseWrite()
 }
 
+// CloseWithLinger stops local I/O and queues FIN. The peer gets linger to
+// finish after the FIN has been written. Neither frame takes a data slot.
+func (s *Stream) CloseWithLinger(linger time.Duration) error {
+	s.stateLock.Lock()
+	if !isClosedChan(s.readDone) {
+		s.stopReadLocked()
+		s.lingerDelay = linger
+		s.startLingerLocked()
+	}
+	s.stateLock.Unlock()
+	return s.CloseWrite()
+}
+
+func (s *Stream) markFINWritten() {
+	s.stateLock.Lock()
+	defer s.stateLock.Unlock()
+	s.finWritten = true
+	s.startLingerLocked()
+}
+
+func (s *Stream) startLingerLocked() {
+	if s.finWritten && s.state != streamFinished && isClosedChan(s.readDone) && s.linger == nil && !s.session.IsClosed() {
+		s.linger = time.AfterFunc(s.lingerDelay, func() { _ = s.Reset() })
+	}
+}
+
+func (s *Stream) stopLingerLocked() {
+	if s.linger != nil {
+		s.linger.Stop()
+		s.linger = nil
+	}
+}
+
 // forceClose is used for when the session is exiting
 func (s *Stream) forceClose(err error) {
 	s.stateLock.Lock()
 	if s.readState == halfOpen {
 		s.readState = halfReset
 		s.readErr = err
+		s.stopReadLocked()
 	}
 	if s.writeState == halfOpen {
 		s.writeState = halfReset
 		s.writeErr = err
+		close(s.writeDone)
 	}
 	s.state = streamFinished
+	s.stopLingerLocked()
 	s.notifyWaiting()
 	s.stateLock.Unlock()
 
@@ -388,6 +461,9 @@ func (s *Stream) forceClose(err error) {
 
 // called when fully closed to release any system resources.
 func (s *Stream) cleanup() {
+	s.stateLock.Lock()
+	s.stopLingerLocked()
+	s.stateLock.Unlock()
 	s.session.closeStream(s.id)
 	s.readDeadline.set(time.Time{})
 	s.writeDeadline.set(time.Time{})
@@ -439,10 +515,12 @@ func (s *Stream) processFlags(hdr header, flags uint16) {
 		if s.readState == halfOpen {
 			s.readState = halfReset
 			s.readErr = resetErr
+			s.stopReadLocked()
 		}
 		if s.writeState == halfOpen {
 			s.writeState = halfReset
 			s.writeErr = resetErr
+			close(s.writeDone)
 		}
 		s.state = streamFinished
 		s.stateLock.Unlock()
